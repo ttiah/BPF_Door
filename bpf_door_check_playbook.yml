@@ -1,0 +1,164 @@
+---
+- name: BPF Door 점검 플레이북
+  hosts: target_servers
+  become: yes
+  gather_facts: yes
+  vars:
+    script_name: "bpf_door_check.py"
+    local_script_path: "scripts/{{ script_name }}"
+    remote_script_path: "/tmp/{{ script_name }}"
+    results_path: "/tmp/bpf_door_results_{{ ansible_hostname }}_{{ ansible_date_time.epoch }}.json"
+    
+  tasks:
+    - name: Python3 및 필수 패키지 설치 확인
+      package:
+        name:
+          - python3
+          - python3-pip
+          - python3-psutil
+        state: present
+      tags: [setup]
+
+    - name: psutil 설치 상태 확인
+      command: python3 -c "import psutil; print('psutil 사용 가능:', psutil.__version__)"
+      register: psutil_status
+      ignore_errors: yes
+      tags: [setup]
+
+    - name: psutil 상태 출력
+      debug:
+        msg: "{{ psutil_status.stdout if psutil_status.rc == 0 else 'psutil을 찾을 수 없습니다. 시스템 패키지 설치를 확인하세요.' }}"
+      tags: [setup]
+
+    - name: Python psutil 모듈 확인
+      command: python3 -c "import psutil; print('psutil version:', psutil.__version__)"
+      register: psutil_check
+      changed_when: false
+      failed_when: false
+      tags: [setup]
+
+    - name: psutil 설치 상태 출력
+      debug:
+        msg: "{{ psutil_check.stdout if psutil_check.rc == 0 else 'psutil 모듈을 찾을 수 없습니다. 시스템 패키지로 설치를 시도했습니다.' }}"
+      tags: [setup]
+
+    - name: BPF Door 점검 스크립트 복사
+      copy:
+        src: "{{ local_script_path }}"
+        dest: "{{ remote_script_path }}"
+        mode: '0755'
+        owner: root
+        group: root
+      tags: [deploy]
+
+    - name: BPF Door 점검 실행 (JSON 출력)
+      command: python3 {{ remote_script_path }} --json
+      register: bpf_check_result
+      changed_when: false
+      failed_when: bpf_check_result.rc != 0
+      tags: [check]
+
+    - name: 점검 결과 출력 확인
+      debug:
+        msg: |
+          스크립트 실행 결과:
+          Return Code: {{ bpf_check_result.rc }}
+          STDOUT 길이: {{ bpf_check_result.stdout | length }}
+          STDERR: {{ bpf_check_result.stderr }}
+          JSON 시작 여부: {{ bpf_check_result.stdout.startswith('{') }}
+      tags: [debug]
+
+    - name: 점검 결과를 파일로 저장
+      copy:
+        content: "{{ bpf_check_result.stdout }}"
+        dest: "{{ results_path }}"
+        mode: '0644'
+      when: bpf_check_result.stdout != ""
+      tags: [save]
+
+    - name: 점검 결과 파싱
+      set_fact:
+        bpf_results: "{{ bpf_check_result.stdout | from_json }}"
+      when: bpf_check_result.stdout != "" and bpf_check_result.stdout.startswith('{')
+      ignore_errors: yes
+      tags: [parse]
+
+    - name: JSON 파싱 실패시 기본값 설정
+      set_fact:
+        bpf_results:
+          hostname: "{{ ansible_hostname }}"
+          timestamp: "{{ ansible_date_time.iso8601 }}"
+          checks:
+            bpf_processes: { status: "error", error: "JSON parsing failed" }
+            suspicious_connections: { status: "error", error: "JSON parsing failed" }
+            bpf_programs: { status: "error", error: "JSON parsing failed" }
+            suspicious_files: { status: "error", error: "JSON parsing failed" }
+            kernel_modules: { status: "error", error: "JSON parsing failed" }
+      when: bpf_results is not defined
+      tags: [parse]
+
+    - name: 점검 결과 요약 출력
+      debug:
+        msg: |
+          ===== BPF Door 점검 결과 요약 =====
+          호스트: {{ bpf_results.hostname }}
+          점검 시간: {{ bpf_results.timestamp }}
+          
+          BPF 프로세스: {{ bpf_results.checks.bpf_processes.status }} ({{ bpf_results.checks.bpf_processes.count | default(0) }}개)
+          의심스러운 연결: {{ bpf_results.checks.suspicious_connections.status }} ({{ bpf_results.checks.suspicious_connections.count | default(0) }}개)
+          BPF 프로그램: {{ bpf_results.checks.bpf_programs.status }} (전체: {{ bpf_results.checks.bpf_programs.count | default(0) }}개, 의심: {{ bpf_results.checks.bpf_programs.suspicious_count | default(0) }}개)
+          의심스러운 파일: {{ bpf_results.checks.suspicious_files.status }} ({{ bpf_results.checks.suspicious_files.count | default(0) }}개)
+          커널 모듈: {{ bpf_results.checks.kernel_modules.status }} ({{ bpf_results.checks.kernel_modules.count | default(0) }}개)
+      tags: [report]
+
+    - name: 위험 요소 발견시 경고
+      debug:
+        msg: |
+          ⚠️  경고: {{ inventory_hostname }}에서 의심스러운 활동이 발견되었습니다!
+          상세 내용을 확인하세요: {{ results_path }}
+      when: >
+        (bpf_results.checks.bpf_processes.status == 'found' and bpf_results.checks.bpf_processes.count > 0) or
+        (bpf_results.checks.suspicious_connections.status == 'found' and bpf_results.checks.suspicious_connections.count > 0) or
+        (bpf_results.checks.suspicious_files.status == 'found' and bpf_results.checks.suspicious_files.count > 0) or
+        (bpf_results.checks.bpf_programs.status == 'suspicious' and bpf_results.checks.bpf_programs.suspicious_count | default(0) > 0)
+      tags: [alert]
+
+    - name: 점검 결과 파일을 로컬로 가져오기
+      fetch:
+        src: "{{ results_path }}"
+        dest: "./results/{{ inventory_hostname }}_bpf_door_results.json"
+        flat: yes
+      tags: [fetch]
+
+    - name: 원격 서버 임시 파일 정리
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ remote_script_path }}"
+        - "{{ results_path }}"
+      tags: [cleanup]
+
+    - name: 이전 BPF Door 점검 관련 파일들 정리
+      shell: |
+        # /tmp에서 BPF Door 관련 파일들 찾아서 삭제
+        find /tmp -name "bpf_door_check.py*" -type f -delete 2>/dev/null || true
+        find /tmp -name "bpf_door_results_*" -type f -delete 2>/dev/null || true
+        # 7일 이상 된 임시 파일들 정리
+        find /tmp -name "*bpf*door*" -type f -mtime +7 -delete 2>/dev/null || true
+      ignore_errors: yes
+      tags: [cleanup, deep_cleanup]
+
+    - name: 정리 완료 확인
+      shell: |
+        echo "=== 정리 완료 ==="
+        echo "남은 BPF Door 관련 파일:"
+        find /tmp -name "*bpf*door*" -type f 2>/dev/null | head -5 || echo "관련 파일 없음"
+      register: cleanup_status
+      ignore_errors: yes
+      tags: [cleanup]
+
+    - name: 정리 결과 출력
+      debug:
+        msg: "{{ cleanup_status.stdout_lines }}"
+      tags: [cleanup]

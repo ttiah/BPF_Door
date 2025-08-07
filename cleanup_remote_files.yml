@@ -1,0 +1,80 @@
+---
+- name: BPF Door 점검 관련 원격 파일 정리 플레이북
+  hosts: target_servers
+  become: yes
+  gather_facts: yes
+  
+  tasks:
+    - name: 현재 BPF Door 관련 파일 확인
+      shell: |
+        echo "=== 현재 BPF Door 관련 파일 목록 ==="
+        find /tmp -name "*bpf*door*" -type f -ls 2>/dev/null || echo "관련 파일 없음"
+        find /tmp -name "bpf_door_check.py*" -type f -ls 2>/dev/null || echo "점검 스크립트 없음"
+        find /tmp -name "bpf_door_results_*" -type f -ls 2>/dev/null || echo "결과 파일 없음"
+      register: current_files
+      ignore_errors: yes
+      tags: [check]
+
+    - name: 현재 파일 목록 출력
+      debug:
+        msg: "{{ current_files.stdout_lines }}"
+      tags: [check]
+
+    - name: BPF Door 점검 스크립트 삭제
+      shell: |
+        find /tmp -name "bpf_door_check.py*" -type f -delete -print 2>/dev/null || true
+      register: script_cleanup
+      tags: [cleanup]
+
+    - name: BPF Door 결과 파일 삭제
+      shell: |
+        find /tmp -name "bpf_door_results_*" -type f -delete -print 2>/dev/null || true
+      register: results_cleanup
+      tags: [cleanup]
+
+    - name: 기타 BPF Door 관련 파일 삭제
+      shell: |
+        find /tmp -name "*bpf*door*" -type f -delete -print 2>/dev/null || true
+      register: other_cleanup
+      tags: [cleanup]
+
+    - name: 오래된 임시 파일 정리 (7일 이상)
+      shell: |
+        find /tmp -name "*bpf*" -type f -mtime +7 -delete -print 2>/dev/null || true
+        find /tmp -name "*door*" -type f -mtime +7 -delete -print 2>/dev/null || true
+      register: old_files_cleanup
+      ignore_errors: yes
+      tags: [cleanup, deep]
+
+    - name: 정리 완료 후 확인
+      shell: |
+        echo "=== 정리 완료 후 상태 ==="
+        find /tmp -name "*bpf*door*" -type f -ls 2>/dev/null || echo "BPF Door 관련 파일 모두 삭제됨"
+        echo "=== /tmp 디스크 사용량 ==="
+        du -sh /tmp 2>/dev/null || echo "디스크 사용량 확인 불가"
+      register: final_status
+      tags: [verify]
+
+    - name: 최종 정리 결과 출력
+      debug:
+        msg: |
+          ===== 원격 서버 파일 정리 완료 =====
+          호스트: {{ inventory_hostname }}
+          
+          삭제된 스크립트: {{ script_cleanup.stdout_lines | length }}개
+          삭제된 결과 파일: {{ results_cleanup.stdout_lines | length }}개
+          삭제된 기타 파일: {{ other_cleanup.stdout_lines | length }}개
+          삭제된 오래된 파일: {{ old_files_cleanup.stdout_lines | length }}개
+          
+          {{ final_status.stdout }}
+      tags: [verify]
+
+    - name: 정리 요약 저장
+      local_action:
+        module: copy
+        content: |
+          BPF Door 파일 정리 완료 - {{ ansible_date_time.iso8601 }}
+          호스트: {{ inventory_hostname }}
+          삭제된 파일 수: {{ (script_cleanup.stdout_lines | length) + (results_cleanup.stdout_lines | length) + (other_cleanup.stdout_lines | length) }}개
+        dest: "./cleanup_log_{{ inventory_hostname }}.txt"
+      tags: [log]
